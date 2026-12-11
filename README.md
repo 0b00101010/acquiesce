@@ -7,8 +7,8 @@
 - 메시지는 어디에도 저장되지 않습니다. 둘 다 접속해 있을 때만 전달되고, 프로그램을 끄면 사라집니다.
 
 ```
-alice#9579: hello world
-bob#86f7: hello! 안녕하세요
+[12:42] alice#9579: hello world
+[12:42] bob#86f7: hello! 안녕하세요
 (to bob#86f7) > _
 ```
 

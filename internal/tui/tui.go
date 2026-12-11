@@ -648,7 +648,7 @@ func (m Model) renderLine(l line, prefix bool) string {
 		if l.mine {
 			who = stMe.Render(l.who)
 		}
-		s = who + ": " + l.text
+		s = stSys.Render(l.at.Format("[15:04]")) + " " + who + ": " + l.text
 	}
 	if prefix && l.peer != "" {
 		s = stSys.Render("["+l.peer+"] ") + s
