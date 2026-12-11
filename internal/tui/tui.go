@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/0b00101010/acquiesce/internal/client"
+	"github.com/0b00101010/acquiesce/internal/emoji"
 	"github.com/0b00101010/acquiesce/internal/identity"
 	"github.com/0b00101010/acquiesce/internal/store"
 	"github.com/charmbracelet/bubbles/textinput"
@@ -85,6 +86,7 @@ type Model struct {
 	lastPeer string   // most recent chat partner, for Ctrl+R
 	hidden   bool     // Esc: screen blanked
 	hiddenN  int      // messages received while hidden
+	noEmoji  bool     // /emoji off: send :shortcodes: as typed
 	blocked  map[string]bool
 	scroll   int
 	quitting bool
@@ -442,6 +444,7 @@ const helpText = `commands:
   /who              list online users
   /fp [id]          show your full fingerprint, or <id>'s, to compare in person
   /trust <id>       accept <id>'s NEW key after a key-change warning
+  /emoji [on|off]   list :shortcodes: (e.g. :thinking: -> 🤔), or turn conversion on/off
   /clear [all]      wipe this conversation's history (or all) from the screen and memory
   /close [id]       end a chat            /quit  exit
 keys: Esc hide/show the screen instantly
@@ -552,6 +555,29 @@ func (m Model) submit(text string) (tea.Model, tea.Cmd) {
 			m.lines = kept
 		}
 		m.scroll = 0
+	case "/emoji":
+		switch arg {
+		case "on":
+			m.noEmoji = false
+			m.sys(m.active, "emoji shortcodes on: :thinking: is sent as "+emoji.Replace(":thinking:"))
+		case "off":
+			m.noEmoji = true
+			m.sys(m.active, "emoji shortcodes off: text is sent as typed")
+		default:
+			var row []string
+			for _, c := range emoji.Codes() {
+				e, _ := emoji.Lookup(c)
+				row = append(row, e+" :"+c+":")
+				if len(row) == 4 {
+					m.sys(m.active, strings.Join(row, "  "))
+					row = nil
+				}
+			}
+			if len(row) > 0 {
+				m.sys(m.active, strings.Join(row, "  "))
+			}
+			m.sys(m.active, "/emoji off to send shortcodes as typed, /emoji on to convert again")
+		}
 	case "/to":
 		if arg == "" {
 			m.sys(m.active, "usage: /to <id>")
@@ -597,6 +623,9 @@ func (m Model) submit(text string) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) sendTo(peer, text string) {
+	if !m.noEmoji {
+		text = emoji.Replace(text)
+	}
 	if err := m.c.Send(peer, text); err != nil {
 		m.warn(peer, err.Error())
 		return
