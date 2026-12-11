@@ -1,5 +1,7 @@
 # acquiesce
 
+[![CI](https://github.com/0b00101010/acquiesce/actions/workflows/ci.yml/badge.svg)](https://github.com/0b00101010/acquiesce/actions/workflows/ci.yml)
+
 내부망용 **종단간 암호화(E2E) 터미널 채팅**입니다. 바이너리 하나로 서버와 클라이언트를 모두 실행합니다.
 
 - 계정 DB가 없습니다. id와 비밀번호로 키쌍을 **결정적으로 유도**하며, 이렇게 만든 공개키가 곧 신원입니다.
@@ -12,7 +14,31 @@
 (to bob#86f7) > _
 ```
 
-## 빌드
+## 설치
+
+[Releases](https://github.com/0b00101010/acquiesce/releases)에서 OS에 맞는 파일을 받으면 Go 없이 바로 실행할 수 있습니다.
+
+| OS | 파일 |
+|---|---|
+| Windows | `acquiesce-windows-amd64.exe` |
+| macOS (Apple Silicon / Intel) | `acquiesce-darwin-arm64` / `acquiesce-darwin-amd64` |
+| Linux | `acquiesce-linux-amd64` |
+
+macOS와 Linux는 받은 뒤 실행 권한을 줘야 합니다.
+
+```bash
+chmod +x acquiesce-darwin-arm64
+```
+
+macOS에서 "확인되지 않은 개발자" 경고가 뜨면 아래 명령으로 격리 속성을 지운 뒤 실행하세요.
+
+```bash
+xattr -d com.apple.quarantine acquiesce-darwin-arm64
+```
+
+릴리스는 `v*` 태그(예: `v0.1.0`)를 push하면 GitHub Actions가 자동으로 빌드해서 올립니다. 받은 파일은 같이 올라가는 `SHA256SUMS`로 무결성을 확인할 수 있습니다.
+
+## 직접 빌드
 
 Go 1.26 이상이 필요합니다.
 
@@ -71,7 +97,7 @@ id와 비밀번호는 셸 기록에 남지 않도록 실행 후 로그인 화면
 | `Esc` | 화면을 즉시 가립니다. 다시 누르면 돌아옵니다. 가려진 동안에는 새 메시지 개수만 보이고 입력은 무시됩니다 |
 | `Ctrl+L` | 패널 모드와 간단 모드를 전환합니다 |
 | `Tab` / `Ctrl+N` / `Ctrl+P` | 대화 상대를 전환합니다 |
-| `PgUp` / `PgDn` | 스크롤합니다 |
+| `↑` / `↓`, `PgUp` / `PgDn` | 한 줄씩 / 한 화면씩 스크롤합니다 |
 | `Ctrl+C` | 종료합니다 |
 
 ### 화면 모드
