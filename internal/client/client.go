@@ -21,15 +21,15 @@ import (
 type EventKind int
 
 const (
-	EvWho         EventKind = iota // online list changed (Users)
-	EvRequest                      // Peer asks to chat; answer with Accept/Reject
-	EvOpened                       // E2E chat with Peer established
-	EvMessage                      // Text from Peer (or from us, Outgoing=true)
-	EvClosed                       // chat with Peer ended (Text = reason)
-	EvRejected                     // Peer declined our request
-	EvKeyMismatch                  // Peer's key differs from the trusted one: blocked until Trust
-	EvInfo                         // informational / non-fatal error text
-	EvDisconnected                 // connection to the server is gone (Text = reason)
+	EvWho          EventKind = iota // online list changed (Users)
+	EvRequest                       // Peer asks to chat; answer with Accept/Reject
+	EvOpened                        // E2E chat with Peer established
+	EvMessage                       // Text from Peer (or from us, Outgoing=true)
+	EvClosed                        // chat with Peer ended (Text = reason)
+	EvRejected                      // Peer declined our request
+	EvKeyMismatch                   // Peer's key differs from the trusted one: blocked until Trust
+	EvInfo                          // informational / non-fatal error text
+	EvDisconnected                  // connection to the server is gone (Text = reason)
 )
 
 // Event is something for the UI to show.

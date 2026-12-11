@@ -81,6 +81,10 @@ type Model struct {
 	pubs     map[string][]byte
 	unread   map[string]int
 	requests map[string]bool
+	reqOrder []string // requesters, oldest first
+	lastPeer string   // most recent chat partner, for Ctrl+R
+	hidden   bool     // Esc: screen blanked
+	hiddenN  int      // messages received while hidden
 	blocked  map[string]bool
 	scroll   int
 	quitting bool
@@ -239,6 +243,27 @@ func (m *Model) add(l line) {
 func (m *Model) sys(peer, text string)  { m.add(line{peer: peer, text: text, kind: lkSys}) }
 func (m *Model) warn(peer, text string) { m.add(line{peer: peer, text: text, kind: lkWarn}) }
 
+// latestRequest is the most recent chat request still waiting for an answer.
+func (m Model) latestRequest() string {
+	for i := len(m.reqOrder) - 1; i >= 0; i-- {
+		if m.requests[m.reqOrder[i]] {
+			return m.reqOrder[i]
+		}
+	}
+	return ""
+}
+
+func (m *Model) dropRequest(peer string) {
+	delete(m.requests, peer)
+	out := m.reqOrder[:0]
+	for _, p := range m.reqOrder {
+		if p != peer {
+			out = append(out, p)
+		}
+	}
+	m.reqOrder = out
+}
+
 func (m *Model) setActive(peer string) {
 	m.active = peer
 	delete(m.unread, peer)
@@ -261,10 +286,32 @@ func (m Model) updateChat(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.handleEvent(msg.ev)
 		return m, listen(m.c)
 	case tea.KeyMsg:
+		if msg.Type == tea.KeyEsc {
+			m.hidden = !m.hidden
+			m.hiddenN = 0
+			return m, nil
+		}
+		if m.hidden { // ignore typing while hidden so nothing is sent by accident
+			return m, nil
+		}
 		switch msg.Type {
 		case tea.KeyCtrlL:
 			m.compact = !m.compact
 			return m, nil
+		case tea.KeyCtrlR:
+			if m.lastPeer == "" {
+				m.sys(m.active, "no recent chat to reconnect to")
+				return m, nil
+			}
+			if m.c.HasSession(m.lastPeer) {
+				m.setActive(m.lastPeer)
+				return m, nil
+			}
+			return m.submit("/chat " + m.lastPeer)
+		case tea.KeyCtrlY:
+			return m.submit("/accept")
+		case tea.KeyCtrlX:
+			return m.submit("/reject")
 		case tea.KeyTab, tea.KeyCtrlN:
 			m.cycle(1)
 			return m, nil
@@ -333,25 +380,38 @@ func (m *Model) handleEvent(ev client.Event) {
 	switch ev.Kind {
 	case client.EvWho:
 		m.online = m.online[:0]
+		here := map[string]bool{}
 		for _, u := range ev.Users {
 			m.online = append(m.online, u.ID)
 			m.pubs[u.ID] = u.Pub
+			here[u.ID] = true
+		}
+		for p := range m.requests {
+			if !here[p] { // a request dies with its sender's connection
+				m.dropRequest(p)
+			}
 		}
 	case client.EvRequest:
+		m.dropRequest(ev.Peer)
 		m.requests[ev.Peer] = true
+		m.reqOrder = append(m.reqOrder, ev.Peer)
 		m.pubs[ev.Peer] = ev.PeerPub
-		m.sys(ev.Peer, fmt.Sprintf("%s wants to chat. /accept %s or /reject %s", m.tag(ev.Peer), ev.Peer, ev.Peer))
+		m.sys(ev.Peer, fmt.Sprintf("%s wants to chat. Ctrl+Y accept / Ctrl+X reject (or /accept %s, /reject %s)", m.tag(ev.Peer), ev.Peer, ev.Peer))
 		if m.active == "" {
 			m.setActive(ev.Peer)
 		}
 	case client.EvOpened:
-		delete(m.requests, ev.Peer)
+		m.dropRequest(ev.Peer)
+		m.lastPeer = ev.Peer
 		m.pubs[ev.Peer] = ev.PeerPub
 		m.sys(ev.Peer, "end-to-end encrypted chat with "+m.tag(ev.Peer)+" opened")
 		if m.active == "" {
 			m.setActive(ev.Peer)
 		}
 	case client.EvMessage:
+		if m.hidden {
+			m.hiddenN++
+		}
 		m.add(line{peer: ev.Peer, who: m.tag(ev.Peer), text: ev.Text})
 	case client.EvClosed:
 		m.sys(ev.Peer, ev.Text)
@@ -370,13 +430,18 @@ func (m *Model) handleEvent(ev client.Event) {
 const helpText = `commands:
   /chat <id>        ask <id> for an end-to-end encrypted chat
   /accept [id]      accept a chat request   /reject [id]  decline it
+                    (without id: the most recent request)
   /to <id>          switch the current conversation (Tab / Ctrl+N / Ctrl+P too)
   @<id> <message>   send one message to <id> without switching
   /who              list online users
   /fp [id]          show your full fingerprint, or <id>'s, to compare in person
   /trust <id>       accept <id>'s NEW key after a key-change warning
+  /clear [all]      wipe this conversation's history (or all) from the screen and memory
   /close [id]       end a chat            /quit  exit
-keys: Ctrl+L compact/panel view, PgUp/PgDn scroll, Ctrl+C quit`
+keys: Esc hide/show the screen instantly
+      Ctrl+R reconnect to the most recent chat partner
+      Ctrl+Y accept / Ctrl+X reject the most recent request
+      Ctrl+L compact/panel view, Tab switch, PgUp/PgDn scroll, Ctrl+C quit`
 
 func (m Model) submit(text string) (tea.Model, tea.Cmd) {
 	if strings.HasPrefix(text, "@") {
@@ -437,29 +502,50 @@ func (m Model) submit(text string) (tea.Model, tea.Cmd) {
 			break
 		}
 		m.setActive(arg)
+		m.lastPeer = arg
 		if !m.c.HasSession(arg) {
 			m.sys(arg, "chat request sent to "+m.tag(arg)+", waiting…")
 		}
 	case "/accept":
-		if arg == "" && len(m.requests) == 1 {
-			for p := range m.requests {
-				target = p
+		if arg == "" {
+			if target = m.latestRequest(); target == "" {
+				m.sys(m.active, "no pending chat request")
+				break
 			}
 		}
 		if err := m.c.Accept(target); err != nil {
 			report(err)
 			break
 		}
-		delete(m.requests, target)
+		m.dropRequest(target)
 		m.setActive(target)
 	case "/reject":
-		if arg == "" && len(m.requests) == 1 {
-			for p := range m.requests {
-				target = p
+		if arg == "" {
+			if target = m.latestRequest(); target == "" {
+				m.sys(m.active, "no pending chat request")
+				break
 			}
 		}
-		delete(m.requests, target)
-		report(m.c.Reject(target))
+		m.dropRequest(target)
+		if err := m.c.Reject(target); err != nil {
+			report(err)
+			break
+		}
+		m.sys(target, "declined "+target+"'s chat request")
+	case "/clear":
+		if arg == "all" {
+			m.lines = nil
+			m.unread = map[string]int{}
+		} else {
+			kept := m.lines[:0]
+			for _, l := range m.lines {
+				if l.peer != m.active || m.active == "" && l.peer != "" {
+					kept = append(kept, l)
+				}
+			}
+			m.lines = kept
+		}
+		m.scroll = 0
 	case "/to":
 		if arg == "" {
 			m.sys(m.active, "usage: /to <id>")
@@ -524,6 +610,9 @@ func (m Model) View() string {
 	switch m.phase {
 	case phLogin, phWorking:
 		return m.viewLogin()
+	}
+	if m.hidden {
+		return m.viewHidden()
 	}
 	if m.compact {
 		return m.viewCompact()
@@ -601,6 +690,14 @@ func (m Model) prompt() string {
 		return "> "
 	}
 	return "(to " + m.tag(m.active) + ") > "
+}
+
+func (m Model) viewHidden() string {
+	status := "Esc"
+	if m.hiddenN > 0 {
+		status = fmt.Sprintf("Esc · %d new", m.hiddenN)
+	}
+	return strings.Repeat("\n", max(m.h-1, 0)) + stSys.Render(status)
 }
 
 func (m Model) viewCompact() string {
