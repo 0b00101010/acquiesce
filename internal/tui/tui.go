@@ -1,0 +1,678 @@
+// Package tui is the terminal interface: a login screen, then either the
+// panel layout (user list | conversation | input) or the compact one-line
+// layout. Ctrl+L switches between them.
+package tui
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/0b00101010/acquiesce/internal/client"
+	"github.com/0b00101010/acquiesce/internal/identity"
+	"github.com/0b00101010/acquiesce/internal/store"
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+)
+
+// Config is what the TUI needs to log in.
+type Config struct {
+	Server      string
+	Compact     bool
+	Servers     *store.Store
+	Peers       *store.Store
+	KDF         identity.KDFParams
+	StoreNotice string // shown after login (where TOFU records live)
+}
+
+var (
+	stMe     = lipgloss.NewStyle().Foreground(lipgloss.Color("12")).Bold(true)
+	stPeer   = lipgloss.NewStyle().Foreground(lipgloss.Color("10")).Bold(true)
+	stSys    = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
+	stWarn   = lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Bold(true)
+	stTitle  = lipgloss.NewStyle().Foreground(lipgloss.Color("0")).Background(lipgloss.Color("6")).Padding(0, 1)
+	stSel    = lipgloss.NewStyle().Reverse(true)
+	stBorder = lipgloss.NewStyle().Border(lipgloss.NormalBorder(), false, true, false, false).BorderForeground(lipgloss.Color("8"))
+)
+
+type lineKind int
+
+const (
+	lkMsg lineKind = iota
+	lkSys
+	lkWarn
+)
+
+type line struct {
+	peer string // conversation it belongs to; "" = global
+	who  string // rendered sender tag, for lkMsg
+	mine bool
+	text string
+	kind lineKind
+	at   time.Time
+}
+
+type phase int
+
+const (
+	phLogin phase = iota
+	phWorking
+	phChat
+)
+
+// Model is the Bubble Tea model.
+type Model struct {
+	cfg   Config
+	phase phase
+	w, h  int
+
+	id, pw   textinput.Model
+	focusPW  bool
+	loginErr string
+
+	c        *client.Client
+	input    textinput.Model
+	compact  bool
+	active   string
+	lines    []line
+	online   []string
+	pubs     map[string][]byte
+	unread   map[string]int
+	requests map[string]bool
+	blocked  map[string]bool
+	scroll   int
+	quitting bool
+}
+
+// New builds the model.
+func New(cfg Config) Model {
+	id := textinput.New()
+	id.Placeholder = "id (a-z 0-9 _ -)"
+	id.CharLimit = 32
+	id.Focus()
+	pw := textinput.New()
+	pw.Placeholder = fmt.Sprintf("password (min %d chars)", identity.MinPasswordLen)
+	pw.EchoMode = textinput.EchoPassword
+	pw.EchoCharacter = '•'
+	in := textinput.New()
+	in.Placeholder = "message or /help"
+	in.CharLimit = 4096
+	in.Prompt = "> "
+	return Model{cfg: cfg, id: id, pw: pw, input: in, compact: cfg.Compact,
+		pubs: map[string][]byte{}, unread: map[string]int{}, requests: map[string]bool{}, blocked: map[string]bool{}}
+}
+
+type loggedInMsg struct{ c *client.Client }
+type loginErrMsg struct{ err error }
+type eventMsg struct{ ev client.Event }
+type closedMsg struct{}
+
+func (m Model) Init() tea.Cmd { return textinput.Blink }
+
+func doLogin(cfg Config, id, pw string) tea.Cmd {
+	return func() tea.Msg {
+		me, err := identity.DeriveWith(id, pw, cfg.KDF)
+		if err != nil {
+			return loginErrMsg{err}
+		}
+		c, err := client.Connect(cfg.Server, me, cfg.Servers, cfg.Peers)
+		if err != nil {
+			return loginErrMsg{err}
+		}
+		return loggedInMsg{c}
+	}
+}
+
+func listen(c *client.Client) tea.Cmd {
+	return func() tea.Msg {
+		ev, ok := <-c.Events()
+		if !ok {
+			return closedMsg{}
+		}
+		return eventMsg{ev}
+	}
+}
+
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.w, m.h = msg.Width, msg.Height
+		return m, nil
+	case tea.KeyMsg:
+		if msg.Type == tea.KeyCtrlC {
+			return m.quit()
+		}
+	}
+	switch m.phase {
+	case phLogin, phWorking:
+		return m.updateLogin(msg)
+	default:
+		return m.updateChat(msg)
+	}
+}
+
+func (m Model) quit() (tea.Model, tea.Cmd) {
+	m.quitting = true
+	if m.c != nil {
+		m.c.Close()
+	}
+	return m, tea.Quit
+}
+
+func (m Model) updateLogin(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case loggedInMsg:
+		m.c = msg.c
+		m.phase = phChat
+		m.pw.SetValue("") // drop the password from memory we control
+		m.input.Focus()
+		me := m.c.Me
+		m.sys("", "logged in as "+identity.Tag(me.ID, me.Pub))
+		m.sys("", "your fingerprint: "+identity.PrettyFP(me.Pub))
+		sfp := identity.PrettyFP(m.c.ServerPub)
+		if m.c.ServerFirstSeen {
+			m.sys("", "first connection to "+m.cfg.Server+": server key pinned "+sfp)
+		} else {
+			m.sys("", "server key matches the pinned key "+sfp[:19]+"…")
+		}
+		if m.cfg.StoreNotice != "" {
+			m.sys("", m.cfg.StoreNotice)
+		}
+		m.sys("", "type /help for commands. /chat <id> to start a chat.")
+		return m, tea.Batch(listen(m.c), textinput.Blink)
+	case loginErrMsg:
+		m.phase = phLogin
+		m.loginErr = msg.err.Error()
+		return m, nil
+	case tea.KeyMsg:
+		if m.phase == phWorking {
+			return m, nil
+		}
+		switch msg.Type {
+		case tea.KeyTab, tea.KeyShiftTab, tea.KeyUp, tea.KeyDown:
+			m.focusPW = !m.focusPW
+		case tea.KeyEnter:
+			if !m.focusPW {
+				m.focusPW = true
+			} else {
+				id, pw := strings.TrimSpace(m.id.Value()), m.pw.Value()
+				if err := identity.ValidateID(id); err != nil {
+					m.loginErr = err.Error()
+					return m, nil
+				}
+				if err := identity.ValidatePassword(pw); err != nil {
+					m.loginErr = err.Error()
+					return m, nil
+				}
+				m.loginErr = ""
+				m.phase = phWorking
+				return m, doLogin(m.cfg, id, pw)
+			}
+		}
+		if m.focusPW {
+			m.id.Blur()
+			m.pw.Focus()
+		} else {
+			m.pw.Blur()
+			m.id.Focus()
+		}
+	}
+	var c1, c2 tea.Cmd
+	m.id, c1 = m.id.Update(msg)
+	m.pw, c2 = m.pw.Update(msg)
+	return m, tea.Batch(c1, c2)
+}
+
+func (m *Model) add(l line) {
+	l.at = time.Now()
+	m.lines = append(m.lines, l)
+	if len(m.lines) > 5000 {
+		m.lines = m.lines[len(m.lines)-5000:]
+	}
+	if l.peer != "" && l.peer != m.active {
+		m.unread[l.peer]++
+	}
+}
+
+func (m *Model) sys(peer, text string)  { m.add(line{peer: peer, text: text, kind: lkSys}) }
+func (m *Model) warn(peer, text string) { m.add(line{peer: peer, text: text, kind: lkWarn}) }
+
+func (m *Model) setActive(peer string) {
+	m.active = peer
+	delete(m.unread, peer)
+	m.scroll = 0
+}
+
+func (m Model) tag(id string) string {
+	if pub, ok := m.pubs[id]; ok {
+		return identity.Tag(id, pub)
+	}
+	return id
+}
+
+func (m Model) updateChat(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case closedMsg:
+		m.warn("", "disconnected from server. press Ctrl+C to exit.")
+		return m, nil
+	case eventMsg:
+		m.handleEvent(msg.ev)
+		return m, listen(m.c)
+	case tea.KeyMsg:
+		switch msg.Type {
+		case tea.KeyCtrlL:
+			m.compact = !m.compact
+			return m, nil
+		case tea.KeyTab, tea.KeyCtrlN:
+			m.cycle(1)
+			return m, nil
+		case tea.KeyShiftTab, tea.KeyCtrlP:
+			m.cycle(-1)
+			return m, nil
+		case tea.KeyPgUp:
+			m.scroll += 5
+			return m, nil
+		case tea.KeyPgDown:
+			if m.scroll -= 5; m.scroll < 0 {
+				m.scroll = 0
+			}
+			return m, nil
+		case tea.KeyEnter:
+			text := m.input.Value()
+			m.input.SetValue("")
+			if strings.TrimSpace(text) == "" {
+				return m, nil
+			}
+			return m.submit(text)
+		}
+	}
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(msg)
+	return m, cmd
+}
+
+// peersList is everyone shown in the side list: online users plus anyone we
+// have lines with.
+func (m Model) peersList() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, id := range m.online {
+		if id != m.c.Me.ID && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	for _, l := range m.lines {
+		if l.peer != "" && !seen[l.peer] {
+			seen[l.peer] = true
+			out = append(out, l.peer)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (m *Model) cycle(d int) {
+	list := m.peersList()
+	if len(list) == 0 {
+		return
+	}
+	i := -1
+	for j, p := range list {
+		if p == m.active {
+			i = j
+		}
+	}
+	i = ((i+d)%len(list) + len(list)) % len(list)
+	m.setActive(list[i])
+}
+
+func (m *Model) handleEvent(ev client.Event) {
+	switch ev.Kind {
+	case client.EvWho:
+		m.online = m.online[:0]
+		for _, u := range ev.Users {
+			m.online = append(m.online, u.ID)
+			m.pubs[u.ID] = u.Pub
+		}
+	case client.EvRequest:
+		m.requests[ev.Peer] = true
+		m.pubs[ev.Peer] = ev.PeerPub
+		m.sys(ev.Peer, fmt.Sprintf("%s wants to chat. /accept %s or /reject %s", m.tag(ev.Peer), ev.Peer, ev.Peer))
+		if m.active == "" {
+			m.setActive(ev.Peer)
+		}
+	case client.EvOpened:
+		delete(m.requests, ev.Peer)
+		m.pubs[ev.Peer] = ev.PeerPub
+		m.sys(ev.Peer, "end-to-end encrypted chat with "+m.tag(ev.Peer)+" opened")
+		if m.active == "" {
+			m.setActive(ev.Peer)
+		}
+	case client.EvMessage:
+		m.add(line{peer: ev.Peer, who: m.tag(ev.Peer), text: ev.Text})
+	case client.EvClosed:
+		m.sys(ev.Peer, ev.Text)
+	case client.EvRejected:
+		m.sys(ev.Peer, ev.Peer+" declined the chat")
+	case client.EvKeyMismatch:
+		m.blocked[ev.Peer] = true
+		m.warn(ev.Peer, "!!! "+ev.Text)
+	case client.EvInfo:
+		m.sys(ev.Peer, ev.Text)
+	case client.EvDisconnected:
+		m.warn("", ev.Text)
+	}
+}
+
+const helpText = `commands:
+  /chat <id>        ask <id> for an end-to-end encrypted chat
+  /accept [id]      accept a chat request   /reject [id]  decline it
+  /to <id>          switch the current conversation (Tab / Ctrl+N / Ctrl+P too)
+  @<id> <message>   send one message to <id> without switching
+  /who              list online users
+  /fp [id]          show your full fingerprint, or <id>'s, to compare in person
+  /trust <id>       accept <id>'s NEW key after a key-change warning
+  /close [id]       end a chat            /quit  exit
+keys: Ctrl+L compact/panel view, PgUp/PgDn scroll, Ctrl+C quit`
+
+func (m Model) submit(text string) (tea.Model, tea.Cmd) {
+	if strings.HasPrefix(text, "@") {
+		parts := strings.SplitN(text[1:], " ", 2)
+		if len(parts) < 2 || strings.TrimSpace(parts[1]) == "" {
+			m.sys(m.active, "usage: @<id> <message>")
+			return m, nil
+		}
+		m.sendTo(parts[0], parts[1])
+		return m, nil
+	}
+	if !strings.HasPrefix(text, "/") {
+		if m.active == "" {
+			m.sys("", "no conversation selected: /chat <id> first")
+			return m, nil
+		}
+		m.sendTo(m.active, text)
+		return m, nil
+	}
+	f := strings.Fields(text)
+	cmd, arg := f[0], ""
+	if len(f) > 1 {
+		arg = f[1]
+	}
+	target := arg
+	if target == "" {
+		target = m.active
+	}
+	report := func(err error) {
+		if err != nil {
+			m.warn(target, err.Error())
+		}
+	}
+	switch cmd {
+	case "/quit", "/exit":
+		return m.quit()
+	case "/help":
+		for _, l := range strings.Split(helpText, "\n") {
+			m.sys(m.active, l)
+		}
+	case "/who":
+		var tags []string
+		for _, id := range m.online {
+			t := m.tag(id)
+			if id == m.c.Me.ID {
+				t += " (you)"
+			}
+			tags = append(tags, t)
+		}
+		m.sys(m.active, "online: "+strings.Join(tags, ", "))
+	case "/chat":
+		if arg == "" {
+			m.sys(m.active, "usage: /chat <id>")
+			break
+		}
+		if err := m.c.Chat(arg); err != nil {
+			report(err)
+			break
+		}
+		m.setActive(arg)
+		if !m.c.HasSession(arg) {
+			m.sys(arg, "chat request sent to "+m.tag(arg)+", waiting…")
+		}
+	case "/accept":
+		if arg == "" && len(m.requests) == 1 {
+			for p := range m.requests {
+				target = p
+			}
+		}
+		if err := m.c.Accept(target); err != nil {
+			report(err)
+			break
+		}
+		delete(m.requests, target)
+		m.setActive(target)
+	case "/reject":
+		if arg == "" && len(m.requests) == 1 {
+			for p := range m.requests {
+				target = p
+			}
+		}
+		delete(m.requests, target)
+		report(m.c.Reject(target))
+	case "/to":
+		if arg == "" {
+			m.sys(m.active, "usage: /to <id>")
+			break
+		}
+		m.setActive(arg)
+	case "/close":
+		if err := m.c.CloseChat(target); err != nil {
+			report(err)
+			break
+		}
+		m.sys(target, "chat with "+target+" closed")
+	case "/fp":
+		if arg == "" {
+			m.sys(m.active, "you  "+identity.Tag(m.c.Me.ID, m.c.Me.Pub)+"  "+identity.PrettyFP(m.c.Me.Pub))
+			break
+		}
+		pub, trusted, ok := m.c.PeerKey(arg)
+		if !ok {
+			m.sys(m.active, "unknown user "+arg)
+			break
+		}
+		state := "trusted"
+		if !trusted {
+			state = "NOT trusted (key changed or never chatted)"
+		}
+		m.sys(m.active, fmt.Sprintf("%s  %s  [%s]", identity.Tag(arg, pub), identity.PrettyFP(pub), state))
+	case "/trust":
+		if arg == "" {
+			m.sys(m.active, "usage: /trust <id>")
+			break
+		}
+		if err := m.c.Trust(arg); err != nil {
+			report(err)
+			break
+		}
+		delete(m.blocked, arg)
+		m.sys(arg, "now trusting the new key for "+m.tag(arg))
+	default:
+		m.sys(m.active, "unknown command "+cmd+" (try /help)")
+	}
+	return m, nil
+}
+
+func (m *Model) sendTo(peer, text string) {
+	if err := m.c.Send(peer, text); err != nil {
+		m.warn(peer, err.Error())
+		return
+	}
+	m.add(line{peer: peer, who: identity.Tag(m.c.Me.ID, m.c.Me.Pub), mine: true, text: text})
+}
+
+// ---- rendering ----
+
+func (m Model) View() string {
+	if m.quitting {
+		return ""
+	}
+	if m.w == 0 {
+		return "starting…"
+	}
+	switch m.phase {
+	case phLogin, phWorking:
+		return m.viewLogin()
+	}
+	if m.compact {
+		return m.viewCompact()
+	}
+	return m.viewPanel()
+}
+
+func (m Model) viewLogin() string {
+	var b strings.Builder
+	b.WriteString(stTitle.Render("acquiesce") + "  " + stSys.Render("server "+m.cfg.Server) + "\n\n")
+	b.WriteString("  id       " + m.id.View() + "\n")
+	b.WriteString("  password " + m.pw.View() + "\n\n")
+	if m.phase == phWorking {
+		b.WriteString(stSys.Render("  deriving key and connecting…") + "\n")
+	} else if m.loginErr != "" {
+		b.WriteString(stWarn.Render("  "+m.loginErr) + "\n")
+	}
+	b.WriteString(stSys.Render("\n  Nothing is stored: your key is derived from id+password.\n" +
+		"  The same id+password always gives the same identity; a typo gives a different one.\n" +
+		"  Enter: next/login  Tab: switch field  Ctrl+C: quit"))
+	return b.String()
+}
+
+func (m Model) renderLine(l line, prefix bool) string {
+	var s string
+	switch l.kind {
+	case lkSys:
+		s = stSys.Render("* " + l.text)
+	case lkWarn:
+		s = stWarn.Render(l.text)
+	default:
+		who := stPeer.Render(l.who)
+		if l.mine {
+			who = stMe.Render(l.who)
+		}
+		s = who + ": " + l.text
+	}
+	if prefix && l.peer != "" {
+		s = stSys.Render("["+l.peer+"] ") + s
+	}
+	return s
+}
+
+func wrap(s string, w int) []string {
+	if w < 10 {
+		w = 10
+	}
+	return strings.Split(lipgloss.NewStyle().Width(w).Render(s), "\n")
+}
+
+// tail returns the last n visual rows of the given lines, skipping `scroll`
+// rows from the bottom.
+func (m Model) tail(ls []line, prefix bool, width, n int) []string {
+	var rows []string
+	for _, l := range ls {
+		rows = append(rows, wrap(m.renderLine(l, prefix), width)...)
+	}
+	end := len(rows) - m.scroll
+	if end < 0 {
+		end = 0
+	}
+	start := end - n
+	if start < 0 {
+		start = 0
+	}
+	out := rows[start:end]
+	for len(out) < n {
+		out = append([]string{""}, out...)
+	}
+	return out
+}
+
+func (m Model) prompt() string {
+	if m.active == "" {
+		return "> "
+	}
+	return "(to " + m.tag(m.active) + ") > "
+}
+
+func (m Model) viewCompact() string {
+	peers := map[string]bool{}
+	for _, l := range m.lines {
+		if l.peer != "" {
+			peers[l.peer] = true
+		}
+	}
+	rows := m.tail(m.lines, len(peers) > 1, m.w, m.h-1)
+	in := m.input
+	in.Prompt = m.prompt()
+	in.Width = m.w - lipgloss.Width(in.Prompt) - 1
+	return strings.Join(rows, "\n") + "\n" + in.View()
+}
+
+func (m Model) viewPanel() string {
+	const sideW = 24
+	mainW := m.w - sideW - 1
+	bodyH := m.h - 3 // title, separator, input
+
+	// side list
+	var side []string
+	side = append(side, stSys.Render("online"))
+	for _, p := range m.peersList() {
+		mark := " "
+		switch {
+		case m.blocked[p]:
+			mark = "!"
+		case m.requests[p]:
+			mark = "?"
+		case m.c.HasSession(p):
+			mark = "●"
+		}
+		label := fmt.Sprintf("%s %s", mark, m.tag(p))
+		if n := m.unread[p]; n > 0 {
+			label += fmt.Sprintf(" (%d)", n)
+		}
+		if lipgloss.Width(label) > sideW-1 {
+			label = label[:sideW-2] + "…"
+		}
+		if p == m.active {
+			label = stSel.Render(label)
+		}
+		side = append(side, label)
+	}
+	for len(side) < bodyH {
+		side = append(side, "")
+	}
+	side = side[:bodyH]
+	left := stBorder.Width(sideW).Height(bodyH).Render(strings.Join(side, "\n"))
+
+	// conversation: active peer's lines plus global ones
+	var conv []line
+	for _, l := range m.lines {
+		if l.peer == m.active || l.peer == "" {
+			conv = append(conv, l)
+		}
+	}
+	right := strings.Join(m.tail(conv, false, mainW-1, bodyH), "\n")
+	body := lipgloss.JoinHorizontal(lipgloss.Top, left, " "+strings.ReplaceAll(right, "\n", "\n "))
+
+	title := stTitle.Render("acquiesce") + " " + stSys.Render(fmt.Sprintf("%s · %s · Tab switch · Ctrl+L compact · /help",
+		identity.Tag(m.c.Me.ID, m.c.Me.Pub), m.cfg.Server))
+	in := m.input
+	in.Prompt = m.prompt()
+	in.Width = m.w - lipgloss.Width(in.Prompt) - 1
+	return title + "\n" + body + "\n" + stSys.Render(strings.Repeat("─", m.w)) + "\n" + in.View()
+}
+
+// Run starts the program.
+func Run(cfg Config) error {
+	_, err := tea.NewProgram(New(cfg), tea.WithAltScreen()).Run()
+	return err
+}
