@@ -318,13 +318,19 @@ func (m Model) updateChat(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tea.KeyShiftTab, tea.KeyCtrlP:
 			m.cycle(-1)
 			return m, nil
+		case tea.KeyUp:
+			m.scrollBy(1)
+			return m, nil
+		case tea.KeyDown:
+			m.scrollBy(-1)
+			return m, nil
 		case tea.KeyPgUp:
-			m.scroll += 5
+			_, n := m.convRows()
+			m.scrollBy(max(n-1, 1))
 			return m, nil
 		case tea.KeyPgDown:
-			if m.scroll -= 5; m.scroll < 0 {
-				m.scroll = 0
-			}
+			_, n := m.convRows()
+			m.scrollBy(-max(n-1, 1))
 			return m, nil
 		case tea.KeyEnter:
 			text := m.input.Value()
@@ -441,7 +447,7 @@ const helpText = `commands:
 keys: Esc hide/show the screen instantly
       Ctrl+R reconnect to the most recent chat partner
       Ctrl+Y accept / Ctrl+X reject the most recent request
-      Ctrl+L compact/panel view, Tab switch, PgUp/PgDn scroll, Ctrl+C quit`
+      Ctrl+L compact/panel view, Tab switch, Up/Down PgUp/PgDn scroll, Ctrl+C quit`
 
 func (m Model) submit(text string) (tea.Model, tea.Cmd) {
 	if strings.HasPrefix(text, "@") {
@@ -663,22 +669,48 @@ func wrap(s string, w int) []string {
 	return strings.Split(lipgloss.NewStyle().Width(w).Render(s), "\n")
 }
 
-// tail returns the last n visual rows of the given lines, skipping `scroll`
-// rows from the bottom.
-func (m Model) tail(ls []line, prefix bool, width, n int) []string {
+const sideW = 24
+
+// convRows renders the lines visible in the current view (all lines in
+// compact mode, the active conversation in panel mode) into wrapped rows,
+// and returns them with the number of rows the view can show.
+func (m Model) convRows() ([]string, int) {
+	var ls []line
+	prefix := false
+	width, height := m.w, m.h-1
+	if m.compact {
+		peers := map[string]bool{}
+		for _, l := range m.lines {
+			if l.peer != "" {
+				peers[l.peer] = true
+			}
+		}
+		ls, prefix = m.lines, len(peers) > 1
+	} else {
+		for _, l := range m.lines {
+			if l.peer == m.active || l.peer == "" {
+				ls = append(ls, l)
+			}
+		}
+		width, height = m.w-sideW-2, m.h-3 // side list; title, separator, input
+	}
 	var rows []string
 	for _, l := range ls {
 		rows = append(rows, wrap(m.renderLine(l, prefix), width)...)
 	}
-	end := len(rows) - m.scroll
-	if end < 0 {
-		end = 0
-	}
-	start := end - n
-	if start < 0 {
-		start = 0
-	}
-	out := rows[start:end]
+	return rows, max(height, 1)
+}
+
+// scrollBy moves the view d rows up (negative: down), staying in range.
+func (m *Model) scrollBy(d int) {
+	rows, n := m.convRows()
+	m.scroll = min(max(m.scroll+d, 0), max(len(rows)-n, 0))
+}
+
+// window returns the n rows ending `scroll` rows above the bottom.
+func (m Model) window(rows []string, n int) []string {
+	end := len(rows) - min(m.scroll, max(len(rows)-n, 0))
+	out := rows[max(end-n, 0):end]
 	for len(out) < n {
 		out = append([]string{""}, out...)
 	}
@@ -701,13 +733,7 @@ func (m Model) viewHidden() string {
 }
 
 func (m Model) viewCompact() string {
-	peers := map[string]bool{}
-	for _, l := range m.lines {
-		if l.peer != "" {
-			peers[l.peer] = true
-		}
-	}
-	rows := m.tail(m.lines, len(peers) > 1, m.w, m.h-1)
+	rows := m.window(m.convRows())
 	in := m.input
 	in.Prompt = m.prompt()
 	in.Width = m.w - lipgloss.Width(in.Prompt) - 1
@@ -715,8 +741,6 @@ func (m Model) viewCompact() string {
 }
 
 func (m Model) viewPanel() string {
-	const sideW = 24
-	mainW := m.w - sideW - 1
 	bodyH := m.h - 3 // title, separator, input
 
 	// side list
@@ -750,14 +774,7 @@ func (m Model) viewPanel() string {
 	side = side[:bodyH]
 	left := stBorder.Width(sideW).Height(bodyH).Render(strings.Join(side, "\n"))
 
-	// conversation: active peer's lines plus global ones
-	var conv []line
-	for _, l := range m.lines {
-		if l.peer == m.active || l.peer == "" {
-			conv = append(conv, l)
-		}
-	}
-	right := strings.Join(m.tail(conv, false, mainW-1, bodyH), "\n")
+	right := strings.Join(m.window(m.convRows()), "\n")
 	body := lipgloss.JoinHorizontal(lipgloss.Top, left, " "+strings.ReplaceAll(right, "\n", "\n "))
 
 	title := stTitle.Render("acquiesce") + " " + stSys.Render(fmt.Sprintf("%s · %s · Tab switch · Ctrl+L compact · /help",
