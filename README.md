@@ -1,5 +1,7 @@
 # acquiesce
 
+[![CI](https://github.com/0b00101010/acquiesce/actions/workflows/ci.yml/badge.svg)](https://github.com/0b00101010/acquiesce/actions/workflows/ci.yml)
+
 내부망용 **종단간 암호화(E2E) 터미널 채팅**입니다. 바이너리 하나로 서버와 클라이언트를 모두 실행합니다.
 
 - 계정 DB가 없습니다. id와 비밀번호로 키쌍을 **결정적으로 유도**하며, 이렇게 만든 공개키가 곧 신원입니다.
