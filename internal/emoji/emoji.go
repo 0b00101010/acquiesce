@@ -82,3 +82,51 @@ func Lookup(code string) (string, bool) {
 	e, ok := table[code]
 	return e, ok
 }
+
+// Complete returns up to max shortcodes matching partial (without the
+// leading colon): prefix matches first (shortest first), then codes
+// containing it.
+func Complete(partial string, max int) []string {
+	if partial == "" {
+		return nil
+	}
+	var pre, sub []string
+	for _, c := range Codes() {
+		switch {
+		case strings.HasPrefix(c, partial):
+			pre = append(pre, c)
+		case strings.Contains(c, partial):
+			sub = append(sub, c)
+		}
+	}
+	// Shorter codes first among prefix matches: ":hea" offers heart before
+	// hear_no_evil, and an exact match always comes first.
+	sort.SliceStable(pre, func(i, j int) bool { return len(pre[i]) < len(pre[j]) })
+	out := append(pre, sub...)
+	if len(out) > max {
+		out = out[:max]
+	}
+	return out
+}
+
+// codeChar reports whether r can appear in a shortcode.
+func codeChar(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '+' || r == '-'
+}
+
+// Partial finds an unfinished ":code" ending at rune offset pos in s. It
+// returns the code typed so far and the rune offset of its colon, or ok=false.
+// At least two characters must follow the colon.
+func Partial(s []rune, pos int) (code string, start int, ok bool) {
+	if pos > len(s) {
+		pos = len(s)
+	}
+	i := pos
+	for i > 0 && codeChar(s[i-1]) {
+		i--
+	}
+	if i == 0 || s[i-1] != ':' || pos-i < 2 {
+		return "", 0, false
+	}
+	return string(s[i:pos]), i - 1, true
+}

@@ -314,7 +314,13 @@ func (m Model) updateChat(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.submit("/accept")
 		case tea.KeyCtrlX:
 			return m.submit("/reject")
-		case tea.KeyTab, tea.KeyCtrlN:
+		case tea.KeyTab:
+			if m.completeEmoji() {
+				return m, nil
+			}
+			m.cycle(1)
+			return m, nil
+		case tea.KeyCtrlN:
 			m.cycle(1)
 			return m, nil
 		case tea.KeyShiftTab, tea.KeyCtrlP:
@@ -447,7 +453,8 @@ const helpText = `commands:
   /emoji [on|off]   list :shortcodes: (e.g. :thinking: -> 🤔), or turn conversion on/off
   /clear [all]      wipe this conversation's history (or all) from the screen and memory
   /close [id]       end a chat            /quit  exit
-keys: Esc hide/show the screen instantly
+keys: Tab completes an emoji while typing :code (otherwise switches chat)
+      Esc hide/show the screen instantly
       Ctrl+R reconnect to the most recent chat partner
       Ctrl+Y accept / Ctrl+X reject the most recent request
       Ctrl+L compact/panel view, Tab switch, Up/Down PgUp/PgDn scroll, Ctrl+C quit`
@@ -622,6 +629,60 @@ func (m Model) submit(text string) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+const maxSuggestions = 8
+
+// emojiSuggestions finds an unfinished ":code" just before the cursor.
+func (m Model) emojiSuggestions() (codes []string, start, pos int) {
+	if m.noEmoji {
+		return nil, 0, 0
+	}
+	val := []rune(m.input.Value())
+	pos = m.input.Position()
+	code, start, ok := emoji.Partial(val, pos)
+	if !ok {
+		return nil, 0, 0
+	}
+	return emoji.Complete(code, maxSuggestions), start, pos
+}
+
+// emojiPreview renders the suggestion row, or "" when there is none.
+func (m Model) emojiPreview() string {
+	codes, _, _ := m.emojiSuggestions()
+	if len(codes) == 0 {
+		return ""
+	}
+	var parts []string
+	for i, c := range codes {
+		e, _ := emoji.Lookup(c)
+		item := e + " :" + c + ":"
+		if i == 0 {
+			item = stSel.Render(item)
+		}
+		parts = append(parts, item)
+	}
+	out := strings.Join(parts, "  ") + stSys.Render("  Tab")
+	// keep it on one row
+	for lipgloss.Width(out) > m.w && len(parts) > 1 {
+		parts = parts[:len(parts)-1]
+		out = strings.Join(parts, "  ") + stSys.Render("  Tab")
+	}
+	return out
+}
+
+// completeEmoji replaces the unfinished ":code" with the first suggestion.
+func (m *Model) completeEmoji() bool {
+	codes, start, pos := m.emojiSuggestions()
+	if len(codes) == 0 {
+		return false
+	}
+	e, _ := emoji.Lookup(codes[0])
+	val := []rune(m.input.Value())
+	out := append(append(append([]rune{}, val[:start]...), []rune(e)...), val[pos:]...)
+	m.input.SetValue(string(out))
+	m.input.SetCursor(start + len([]rune(e)))
+	return true
+}
+
 func (m *Model) sendTo(peer, text string) {
 	if !m.noEmoji {
 		text = emoji.Replace(text)
@@ -707,6 +768,9 @@ func (m Model) convRows() ([]string, int) {
 	var ls []line
 	prefix := false
 	width, height := m.w, m.h-1
+	if m.compact && m.emojiPreview() != "" {
+		height-- // the preview takes the row above the input
+	}
 	if m.compact {
 		peers := map[string]bool{}
 		for _, l := range m.lines {
@@ -766,6 +830,9 @@ func (m Model) viewCompact() string {
 	in := m.input
 	in.Prompt = m.prompt()
 	in.Width = m.w - lipgloss.Width(in.Prompt) - 1
+	if p := m.emojiPreview(); p != "" {
+		rows = append(rows, p)
+	}
 	return strings.Join(rows, "\n") + "\n" + in.View()
 }
 
@@ -811,7 +878,11 @@ func (m Model) viewPanel() string {
 	in := m.input
 	in.Prompt = m.prompt()
 	in.Width = m.w - lipgloss.Width(in.Prompt) - 1
-	return title + "\n" + body + "\n" + stSys.Render(strings.Repeat("─", m.w)) + "\n" + in.View()
+	sep := stSys.Render(strings.Repeat("─", m.w))
+	if p := m.emojiPreview(); p != "" {
+		sep = p // the preview takes the separator row
+	}
+	return title + "\n" + body + "\n" + sep + "\n" + in.View()
 }
 
 // Run starts the program.
