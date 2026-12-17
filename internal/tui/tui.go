@@ -26,6 +26,7 @@ type Config struct {
 	Peers       *store.Store
 	KDF         identity.KDFParams
 	StoreNotice string // shown after login (where TOFU records live)
+	NoStore     bool   // write nothing to disk: no temporary copies for /open
 }
 
 var (
@@ -51,6 +52,7 @@ type line struct {
 	who  string // rendered sender tag, for lkMsg
 	mine bool
 	text string
+	img  int // image number, for an image message
 	kind lineKind
 	at   time.Time
 }
@@ -90,6 +92,12 @@ type Model struct {
 	blocked  map[string]bool
 	scroll   int
 	quitting bool
+
+	images    map[int]*img
+	nextImg   int
+	attached  map[int]bool   // images waiting in the input as [Image #n]
+	transfers map[string]int // incoming transfer (peer, id) -> image number
+	tmp       *tempDir
 }
 
 // New builds the model.
@@ -107,7 +115,8 @@ func New(cfg Config) Model {
 	in.CharLimit = 4096
 	in.Prompt = "> "
 	return Model{cfg: cfg, id: id, pw: pw, input: in, compact: cfg.Compact,
-		pubs: map[string][]byte{}, unread: map[string]int{}, requests: map[string]bool{}, blocked: map[string]bool{}}
+		pubs: map[string][]byte{}, unread: map[string]int{}, requests: map[string]bool{}, blocked: map[string]bool{},
+		images: map[int]*img{}, attached: map[int]bool{}, transfers: map[string]int{}, tmp: &tempDir{}}
 }
 
 type loggedInMsg struct{ c *client.Client }
@@ -161,6 +170,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m Model) quit() (tea.Model, tea.Cmd) {
 	m.quitting = true
+	m.tmp.remove()
 	if m.c != nil {
 		m.c.Close()
 	}
@@ -287,6 +297,17 @@ func (m Model) updateChat(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case eventMsg:
 		m.handleEvent(msg.ev)
 		return m, listen(m.c)
+	case sentImageMsg:
+		m.onSent(msg)
+		return m, nil
+	case clipImageMsg:
+		f, err := client.NewImage("clipboard.png", msg.data)
+		if err != nil {
+			m.warn(m.active, "clipboard image: "+err.Error())
+			return m, nil
+		}
+		m.attach(f)
+		return m, nil
 	case tea.KeyMsg:
 		if msg.Type == tea.KeyEsc {
 			m.hidden = !m.hidden
@@ -303,6 +324,23 @@ func (m Model) updateChat(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tea.KeyCtrlU: // wipe the whole input line, wherever the cursor is
 			m.input.SetValue("")
 			return m, nil
+		case tea.KeyCtrlV: // an image on the clipboard, else ordinary text
+			return m, pasteImage
+		case tea.KeyCtrlO:
+			m.openImage("")
+			return m, nil
+		case tea.KeyRunes:
+			if msg.Paste { // a file dropped onto the terminal arrives as its path
+				if p := pastedImagePath(string(msg.Runes)); p != "" {
+					f, err := readImage(p)
+					if err != nil {
+						m.warn(m.active, err.Error())
+						return m, nil
+					}
+					m.attach(f)
+					return m, nil
+				}
+			}
 		case tea.KeyCtrlR:
 			if m.lastPeer == "" {
 				m.sys(m.active, "no recent chat to reconnect to")
@@ -431,7 +469,10 @@ func (m *Model) handleEvent(ev client.Event) {
 		}
 		m.add(line{peer: ev.Peer, who: m.tag(ev.Peer), text: ev.Text})
 	case client.EvClosed:
+		m.abortTransfers(ev.Peer)
 		m.sys(ev.Peer, ev.Text)
+	case client.EvFileStart, client.EvFile, client.EvFileFailed:
+		m.onFileEvent(ev)
 	case client.EvRejected:
 		m.sys(ev.Peer, ev.Peer+" declined the chat")
 	case client.EvKeyMismatch:
@@ -440,6 +481,9 @@ func (m *Model) handleEvent(ev client.Event) {
 	case client.EvInfo:
 		m.sys(ev.Peer, ev.Text)
 	case client.EvDisconnected:
+		for _, p := range m.peersList() {
+			m.abortTransfers(p)
+		}
 		m.warn("", ev.Text)
 	}
 }
@@ -454,32 +498,51 @@ const helpText = `commands:
   /fp [id]          show your full fingerprint, or <id>'s, to compare in person
   /trust <id>       accept <id>'s NEW key after a key-change warning
   /emoji [on|off]   list :shortcodes: (e.g. :thinking: -> 🤔), or turn conversion on/off
+  /img <path>       send an image (also: drop the file onto the terminal, or Ctrl+V)
+  /open [n]         open image #n (default: the latest here) in the system viewer
+  /save [n] [path]  save image #n (default: to Downloads)
   /clear [all]      wipe this conversation's history (or all) from the screen and memory
   /close [id]       end a chat            /quit  exit
 keys: Tab completes an emoji while typing :code (otherwise switches chat)
       Esc hide/show the screen instantly
       Ctrl+U clear the whole input line
+      Ctrl+V paste a clipboard image as [Image #n]; Ctrl+O open the latest image
       Ctrl+R reconnect to the most recent chat partner
       Ctrl+Y accept / Ctrl+X reject the most recent request
       Ctrl+L compact/panel view, Tab switch, Up/Down PgUp/PgDn scroll, Ctrl+C quit`
 
 func (m Model) submit(text string) (tea.Model, tea.Cmd) {
-	if strings.HasPrefix(text, "@") {
-		parts := strings.SplitN(text[1:], " ", 2)
-		if len(parts) < 2 || strings.TrimSpace(parts[1]) == "" {
-			m.sys(m.active, "usage: @<id> <message>")
-			return m, nil
-		}
-		m.sendTo(parts[0], parts[1])
-		return m, nil
-	}
 	if !strings.HasPrefix(text, "/") {
-		if m.active == "" {
+		peer := m.active
+		if strings.HasPrefix(text, "@") {
+			parts := strings.SplitN(text[1:], " ", 2)
+			if len(parts) < 2 || strings.TrimSpace(parts[1]) == "" {
+				m.sys(m.active, "usage: @<id> <message>")
+				return m, nil
+			}
+			peer, text = parts[0], parts[1]
+		}
+		text, imgs := m.takeAttachments(text)
+		if peer == "" {
+			for _, n := range imgs {
+				delete(m.images, n)
+			}
 			m.sys("", "no conversation selected: /chat <id> first")
 			return m, nil
 		}
-		m.sendTo(m.active, text)
-		return m, nil
+		var cmds []tea.Cmd
+		for _, n := range imgs {
+			cmds = append(cmds, m.sendImage(peer, n))
+		}
+		if text != "" {
+			m.sendTo(peer, text)
+		}
+		return m, tea.Batch(cmds...)
+	}
+	m.takeAttachments("") // placeholders do not survive a command
+	rest := ""
+	if i := strings.IndexByte(text, ' '); i >= 0 {
+		rest = strings.TrimSpace(text[i+1:])
 	}
 	f := strings.Fields(text)
 	cmd, arg := f[0], ""
@@ -552,11 +615,39 @@ func (m Model) submit(text string) (tea.Model, tea.Cmd) {
 			break
 		}
 		m.sys(target, "declined "+target+"'s chat request")
+	case "/img", "/image":
+		if rest == "" {
+			m.sys(m.active, "usage: /img <path>  (or drop the file onto the terminal, or Ctrl+V a copied image)")
+			break
+		}
+		if m.active == "" {
+			m.sys("", "no conversation selected: /chat <id> first")
+			break
+		}
+		p := rest
+		if dropped := pastedImagePath(rest); dropped != "" {
+			p = dropped // quoted or escaped like a dropped file
+		}
+		f, err := readImage(p)
+		if err != nil {
+			m.warn(m.active, err.Error())
+			break
+		}
+		n := m.newImage(m.active, true, f, imgSending)
+		return m, m.sendImage(m.active, n)
+	case "/open":
+		m.openImage(arg)
+	case "/save":
+		m.saveImage(rest)
 	case "/clear":
 		if arg == "all" {
 			m.lines = nil
 			m.unread = map[string]int{}
+			m.dropImages("")
 		} else {
+			if m.active != "" {
+				m.dropImages(m.active)
+			}
 			kept := m.lines[:0]
 			for _, l := range m.lines {
 				if l.peer != m.active || m.active == "" && l.peer != "" {
@@ -748,7 +839,11 @@ func (m Model) renderLine(l line, prefix bool) string {
 		if l.mine {
 			who = stMe.Render(l.who)
 		}
-		s = stSys.Render(l.at.Format("[15:04]")) + " " + who + ": " + l.text
+		text := l.text
+		if l.img > 0 {
+			text = m.renderImage(l.img)
+		}
+		s = stSys.Render(l.at.Format("[15:04]")) + " " + who + ": " + text
 	}
 	if prefix && l.peer != "" {
 		s = stSys.Render("["+l.peer+"] ") + s
@@ -891,6 +986,8 @@ func (m Model) viewPanel() string {
 
 // Run starts the program.
 func Run(cfg Config) error {
-	_, err := tea.NewProgram(New(cfg), tea.WithAltScreen()).Run()
+	m := New(cfg)
+	defer m.tmp.remove() // also when the program ends some other way
+	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
 	return err
 }

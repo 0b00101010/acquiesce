@@ -30,6 +30,9 @@ const (
 	EvKeyMismatch                   // Peer's key differs from the trusted one: blocked until Trust
 	EvInfo                          // informational / non-fatal error text
 	EvDisconnected                  // connection to the server is gone (Text = reason)
+	EvFileStart                     // Peer started sending an image (File without Data)
+	EvFile                          // image from Peer fully received (File with Data)
+	EvFileFailed                    // incoming image File.ID was abandoned (Text = reason)
 )
 
 // Event is something for the UI to show.
@@ -40,6 +43,7 @@ type Event struct {
 	Text     string
 	Outgoing bool
 	Users    []wire.User
+	File     *File
 	At       time.Time
 }
 
@@ -60,18 +64,22 @@ type Client struct {
 	ServerPub []byte
 	// ServerFirstSeen is true when the server key was not pinned before.
 	ServerFirstSeen bool
+	// ChunkInterval is the pause between pieces of an outgoing image.
+	ChunkInterval time.Duration
 
 	conn   *wire.Conn
 	peers  *store.Store
 	events chan Event
 
 	sendMu   sync.Mutex // keeps Seal order == wire order
+	fileMu   sync.Mutex // one outgoing image at a time, so pacing holds
 	mu       sync.Mutex
 	online   map[string][]byte
 	pending  map[string]*e2e.Pending  // outgoing requests
 	incoming map[string]*e2e.Envelope // requests waiting for our answer
 	sessions map[string]*e2e.Session
-	blocked  map[string][]byte // key mismatch: latest key seen, until Trust
+	blocked  map[string][]byte             // key mismatch: latest key seen, until Trust
+	inbound  map[string]map[string]*inFile // peer -> transfer id -> image being received
 	closed   bool
 }
 
@@ -132,7 +140,8 @@ func login(raw net.Conn, addr string, me *identity.Identity, servers, peers *sto
 		conn: wc, peers: peers, events: make(chan Event, 256),
 		online: map[string][]byte{}, pending: map[string]*e2e.Pending{},
 		incoming: map[string]*e2e.Envelope{}, sessions: map[string]*e2e.Session{},
-		blocked: map[string][]byte{},
+		blocked: map[string][]byte{}, inbound: map[string]map[string]*inFile{},
+		ChunkInterval: DefaultChunkInterval,
 	}, nil
 }
 
@@ -201,6 +210,7 @@ func (c *Client) dropPeerLocked(peer string) {
 	delete(c.pending, peer)
 	delete(c.incoming, peer)
 	delete(c.sessions, peer)
+	delete(c.inbound, peer)
 }
 
 func (c *Client) onWho(users []wire.User) {
@@ -263,6 +273,7 @@ func (c *Client) onRecv(from string, fromPub, body []byte) {
 		if _, open := c.sessions[from]; open {
 			// The peer restarted the chat (e.g. after reconnecting).
 			delete(c.sessions, from)
+			delete(c.inbound, from)
 			evs = append(evs, Event{Kind: EvClosed, Peer: from, Text: from + " restarted the chat"})
 		}
 		if _, mine := c.pending[from]; mine {
@@ -314,8 +325,11 @@ func (c *Client) onRecv(from string, fromPub, body []byte) {
 		switch in.K {
 		case e2e.IText:
 			evs = append(evs, Event{Kind: EvMessage, Peer: from, PeerPub: s.PeerPub, Text: in.Text})
+		case e2e.IFile, e2e.IChunk:
+			evs = append(evs, c.onFileLocked(from, in)...)
 		case e2e.IClose:
 			delete(c.sessions, from)
+			delete(c.inbound, from)
 			evs = append(evs, Event{Kind: EvClosed, Peer: from, Text: from + " closed the chat"})
 		}
 	}
@@ -441,6 +455,7 @@ func (c *Client) CloseChat(peer string) error {
 	s := c.sessions[peer]
 	delete(c.sessions, peer)
 	delete(c.pending, peer)
+	delete(c.inbound, peer)
 	var env *e2e.Envelope
 	var err error
 	if s != nil {

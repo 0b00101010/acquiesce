@@ -107,7 +107,7 @@ func runClient(args []string) {
 		log.Fatal(err)
 	}
 	err = tui.Run(tui.Config{Server: *addr, Compact: *compact, Servers: servers, Peers: peers,
-		KDF: identity.DefaultKDF, StoreNotice: notice})
+		KDF: identity.DefaultKDF, StoreNotice: notice, NoStore: *noStore})
 	if err != nil {
 		log.Fatal(err)
 	}
