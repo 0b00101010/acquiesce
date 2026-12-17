@@ -300,6 +300,9 @@ func (m Model) updateChat(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tea.KeyCtrlL:
 			m.compact = !m.compact
 			return m, nil
+		case tea.KeyCtrlU: // wipe the whole input line, wherever the cursor is
+			m.input.SetValue("")
+			return m, nil
 		case tea.KeyCtrlR:
 			if m.lastPeer == "" {
 				m.sys(m.active, "no recent chat to reconnect to")
@@ -455,6 +458,7 @@ const helpText = `commands:
   /close [id]       end a chat            /quit  exit
 keys: Tab completes an emoji while typing :code (otherwise switches chat)
       Esc hide/show the screen instantly
+      Ctrl+U clear the whole input line
       Ctrl+R reconnect to the most recent chat partner
       Ctrl+Y accept / Ctrl+X reject the most recent request
       Ctrl+L compact/panel view, Tab switch, Up/Down PgUp/PgDn scroll, Ctrl+C quit`
