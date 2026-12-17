@@ -1,7 +1,12 @@
 package e2e
 
 import (
+	"bytes"
+	"encoding/json"
+	"strings"
 	"testing"
+
+	"github.com/0b00101010/acquiesce/internal/wire"
 
 	"github.com/0b00101010/acquiesce/internal/identity"
 )
@@ -74,6 +79,27 @@ func TestTooLarge(t *testing.T) {
 	big := make([]byte, MaxText+1)
 	if _, err := sa.Seal(Inner{K: IText, Text: string(big)}); err != ErrTooLarge {
 		t.Fatal("oversized message accepted")
+	}
+}
+
+func TestFullChunkFitsInOneFrame(t *testing.T) {
+	sa, sb := handshake(t)
+	data := bytes.Repeat([]byte{0xff}, MaxChunk)
+	env, err := sa.Seal(Inner{K: IChunk, ID: strings.Repeat("f", 64), Seq: 1 << 30, Data: data})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayed := &wire.Msg{T: wire.TRecv, From: strings.Repeat("x", 32), FromPub: make([]byte, 32), Body: env.Marshal()}
+	b, _ := json.Marshal(relayed)
+	if len(b)+16 > wire.MaxFrame { // 16: Noise AEAD tag
+		t.Fatalf("full chunk is %d bytes on the wire, frame limit %d", len(b)+16, wire.MaxFrame)
+	}
+	in, err := sb.Open(env)
+	if err != nil || !bytes.Equal(in.Data, data) {
+		t.Fatalf("chunk round trip: %v", err)
+	}
+	if _, err := sa.Seal(Inner{K: IChunk, Data: make([]byte, MaxChunk+1)}); err != ErrTooLarge {
+		t.Fatal("oversized chunk accepted")
 	}
 }
 

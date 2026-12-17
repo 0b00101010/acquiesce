@@ -35,6 +35,14 @@ import (
 // MaxText is the largest chat message, in bytes.
 const MaxText = 4096
 
+// MaxChunk is the largest piece of file data in one message. The data is
+// base64-encoded three times on its way (inner JSON, envelope JSON, relay
+// JSON), so this keeps a full chunk well under the 64 KiB transport frame.
+const MaxChunk = 20 * 1024
+
+// MaxName is the longest file name carried in a file header.
+const MaxName = 255
+
 // Envelope kinds.
 const (
 	KReq = "req"
@@ -73,12 +81,27 @@ func ParseEnvelope(b []byte) (*Envelope, error) {
 const (
 	IText  = "text"
 	IClose = "close"
+	IFile  = "file"  // header of a file transfer: ID, Name, Size, Chunks, Sum
+	IChunk = "chunk" // one piece of a file transfer: ID, Seq, Data
 )
 
 // Inner is the decrypted content of a msg envelope.
 type Inner struct {
 	K    string `json:"k"`
 	Text string `json:"text,omitempty"`
+
+	// file transfers
+	ID     string `json:"id,omitempty"`
+	Name   string `json:"name,omitempty"`
+	Size   int    `json:"size,omitempty"`
+	Chunks int    `json:"chunks,omitempty"`
+	Sum    []byte `json:"sum,omitempty"` // SHA-256 of the whole file
+	Seq    int    `json:"seq,omitempty"`
+	Data   []byte `json:"data,omitempty"`
+}
+
+func (in *Inner) tooLarge() bool {
+	return len(in.Text) > MaxText || len(in.Data) > MaxChunk || len(in.Name) > MaxName || len(in.ID) > 64
 }
 
 var (
@@ -268,7 +291,7 @@ func otherDir(d byte) byte {
 
 // Seal encrypts an inner message for the peer.
 func (s *Session) Seal(in Inner) (*Envelope, error) {
-	if len(in.Text) > MaxText {
+	if in.tooLarge() {
 		return nil, ErrTooLarge
 	}
 	pt, _ := json.Marshal(in)
@@ -302,7 +325,7 @@ func (s *Session) Open(env *Envelope) (Inner, error) {
 	if err := json.Unmarshal(pt, &in); err != nil {
 		return in, ErrDecrypt
 	}
-	if len(in.Text) > MaxText {
+	if in.tooLarge() {
 		return in, ErrTooLarge
 	}
 	s.recvN = env.N + 1
