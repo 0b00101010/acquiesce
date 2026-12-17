@@ -98,6 +98,7 @@ type Model struct {
 	hidden   bool     // Esc: screen blanked
 	hiddenN  int      // messages received while hidden
 	noEmoji  bool     // /emoji off: send :shortcodes: as typed
+	noRead   bool     // /read off: send no read receipts
 	blocked  map[string]bool
 	scroll   int
 	quitting bool
@@ -191,7 +192,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // messages we have not acknowledged yet: the active one in panel mode, all
 // of them in compact mode, none while the screen is hidden.
 func (m *Model) ackVisible() {
-	if m.hidden || m.c == nil {
+	if m.hidden || m.noRead || m.c == nil {
 		return
 	}
 	for peer, ref := range m.lastIn {
@@ -554,6 +555,7 @@ const helpText = `commands:
   /fp [id]          show your full fingerprint, or <id>'s, to compare in person
   /trust <id>       accept <id>'s NEW key after a key-change warning
   /emoji [on|off]   list :shortcodes: (e.g. :thinking: -> 🤔), or turn conversion on/off
+  /read [on|off]    show, or turn on/off, telling peers when you have read their messages
   /img <path>       send an image (also: drop the file onto the terminal, or Ctrl+V)
   /open [n]         open image #n (default: the latest here) in the system viewer
   /save [n] [path]  save image #n (default: to Downloads)
@@ -713,6 +715,21 @@ func (m Model) submit(text string) (tea.Model, tea.Cmd) {
 			m.lines = kept
 		}
 		m.scroll = 0
+	case "/read":
+		switch arg {
+		case "on":
+			m.noRead = false
+			m.sys(m.active, "read receipts on: peers see when you have read their messages")
+		case "off":
+			m.noRead = true
+			m.sys(m.active, "read receipts off: peers no longer see when you read their messages (you still see theirs)")
+		default:
+			state := "on"
+			if m.noRead {
+				state = "off"
+			}
+			m.sys(m.active, "read receipts are "+state+" (/read on, /read off)")
+		}
 	case "/emoji":
 		switch arg {
 		case "on":
