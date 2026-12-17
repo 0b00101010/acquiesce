@@ -245,6 +245,54 @@ func TestSimultaneousRequests(t *testing.T) {
 	waitFor(t, bob, client.EvMessage, "alice")
 }
 
+func TestReadReceipts(t *testing.T) {
+	e := setup(t)
+	alice := e.login("alice", "alice password 123", nil)
+	bob := e.login("bob", "bob password 4567", nil)
+	waitWho(t, alice, "bob")
+	open(t, alice, bob)
+
+	first, err := alice.SendText("bob", "one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := alice.SendText("bob", "two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Session != second.Session || second.N <= first.N {
+		t.Fatalf("refs %+v then %+v", first, second)
+	}
+	waitFor(t, bob, client.EvMessage, "alice")
+	got := waitFor(t, bob, client.EvMessage, "alice")
+	if got.Ref != second {
+		t.Fatalf("bob saw %+v, alice sent %+v", got.Ref, second)
+	}
+	if err := bob.MarkRead("alice", got.Ref); err != nil {
+		t.Fatal(err)
+	}
+	if ev := waitFor(t, alice, client.EvRead, "bob"); ev.Ref != second {
+		t.Fatalf("read up to %+v, want %+v", ev.Ref, second)
+	}
+
+	// A receipt for an earlier chat is not sent into a new one.
+	alice.CloseChat("bob")
+	waitFor(t, bob, client.EvClosed, "alice")
+	open(t, alice, bob)
+	if err := bob.MarkRead("alice", got.Ref); err != nil {
+		t.Fatal(err)
+	}
+	bob.Send("alice", "ping")
+	waitFor(t, alice, client.EvMessage, "bob")
+	select {
+	case ev := <-alice.Events():
+		if ev.Kind == client.EvRead {
+			t.Fatalf("stale receipt delivered: %+v", ev.Ref)
+		}
+	default:
+	}
+}
+
 // Someone logs in as "bob" with a different password (or a malicious server
 // substitutes bob's key). Alice already trusts the real bob, so she must be
 // warned and the impostor blocked until she explicitly trusts the new key.

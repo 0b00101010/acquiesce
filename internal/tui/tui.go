@@ -55,6 +55,15 @@ type line struct {
 	img  int // image number, for an image message
 	kind lineKind
 	at   time.Time
+
+	ref    client.MsgRef // the message on the wire, for read receipts
+	readAt time.Time     // mine: when the peer read it (zero: not yet)
+}
+
+// readMark is the latest read receipt from a peer.
+type readMark struct {
+	ref client.MsgRef
+	at  time.Time
 }
 
 type phase int
@@ -98,6 +107,10 @@ type Model struct {
 	attached  map[int]bool   // images waiting in the input as [Image #n]
 	transfers map[string]int // incoming transfer (peer, id) -> image number
 	tmp       *tempDir
+
+	lastIn map[string]client.MsgRef // latest message shown from each peer
+	acked  map[string]client.MsgRef // what we last told each peer we read
+	readUp map[string]readMark      // each peer's latest receipt to us
 }
 
 // New builds the model.
@@ -116,7 +129,8 @@ func New(cfg Config) Model {
 	in.Prompt = "> "
 	return Model{cfg: cfg, id: id, pw: pw, input: in, compact: cfg.Compact,
 		pubs: map[string][]byte{}, unread: map[string]int{}, requests: map[string]bool{}, blocked: map[string]bool{},
-		images: map[int]*img{}, attached: map[int]bool{}, transfers: map[string]int{}, tmp: &tempDir{}}
+		images: map[int]*img{}, attached: map[int]bool{}, transfers: map[string]int{}, tmp: &tempDir{},
+		lastIn: map[string]client.MsgRef{}, acked: map[string]client.MsgRef{}, readUp: map[string]readMark{}}
 }
 
 type loggedInMsg struct{ c *client.Client }
@@ -164,8 +178,47 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case phLogin, phWorking:
 		return m.updateLogin(msg)
 	default:
-		return m.updateChat(msg)
+		next, cmd := m.updateChat(msg)
+		if nm, ok := next.(Model); ok && !nm.quitting {
+			nm.ackVisible()
+			return nm, cmd
+		}
+		return next, cmd
 	}
+}
+
+// ackVisible sends a read receipt for every conversation on screen with
+// messages we have not acknowledged yet: the active one in panel mode, all
+// of them in compact mode, none while the screen is hidden.
+func (m *Model) ackVisible() {
+	if m.hidden || m.c == nil {
+		return
+	}
+	for peer, ref := range m.lastIn {
+		if !m.compact && peer != m.active || m.acked[peer] == ref {
+			continue
+		}
+		m.acked[peer] = ref
+		m.c.MarkRead(peer, ref) // fails only if the chat is gone; nothing to tell then
+	}
+}
+
+// onRead records a peer's receipt on our messages it covers.
+func (m *Model) onRead(peer string, ref client.MsgRef, at time.Time) {
+	m.readUp[peer] = readMark{ref, at}
+	for i := range m.lines {
+		m.applyRead(&m.lines[i])
+	}
+}
+
+// applyRead marks one of our lines read if the peer's latest receipt covers it.
+func (m *Model) applyRead(l *line) {
+	r, ok := m.readUp[l.peer]
+	if !ok || !l.mine || !l.readAt.IsZero() || l.ref.Session == "" ||
+		l.ref.Session != r.ref.Session || l.ref.N > r.ref.N {
+		return
+	}
+	l.readAt = r.at
 }
 
 func (m Model) quit() (tea.Model, tea.Cmd) {
@@ -467,7 +520,10 @@ func (m *Model) handleEvent(ev client.Event) {
 		if m.hidden {
 			m.hiddenN++
 		}
-		m.add(line{peer: ev.Peer, who: m.tag(ev.Peer), text: ev.Text})
+		m.add(line{peer: ev.Peer, who: m.tag(ev.Peer), text: ev.Text, ref: ev.Ref})
+		m.lastIn[ev.Peer] = ev.Ref
+	case client.EvRead:
+		m.onRead(ev.Peer, ev.Ref, ev.At)
 	case client.EvClosed:
 		m.abortTransfers(ev.Peer)
 		m.sys(ev.Peer, ev.Text)
@@ -782,11 +838,12 @@ func (m *Model) sendTo(peer, text string) {
 	if !m.noEmoji {
 		text = emoji.Replace(text)
 	}
-	if err := m.c.Send(peer, text); err != nil {
+	ref, err := m.c.SendText(peer, text)
+	if err != nil {
 		m.warn(peer, err.Error())
 		return
 	}
-	m.add(line{peer: peer, who: identity.Tag(m.c.Me.ID, m.c.Me.Pub), mine: true, text: text})
+	m.add(line{peer: peer, who: identity.Tag(m.c.Me.ID, m.c.Me.Pub), mine: true, text: text, ref: ref})
 }
 
 // ---- rendering ----
@@ -886,9 +943,23 @@ func (m Model) convRows() ([]string, int) {
 		}
 		width, height = m.w-sideW-2, m.h-3 // side list; title, separator, input
 	}
+	// "read [hh:mm]" goes under the latest of our messages each peer has read.
+	lastRead := map[string]int{}
+	for i, l := range ls {
+		if l.mine && !l.readAt.IsZero() {
+			lastRead[l.peer] = i
+		}
+	}
 	var rows []string
-	for _, l := range ls {
+	for i, l := range ls {
 		rows = append(rows, wrap(m.renderLine(l, prefix), width)...)
+		if j, ok := lastRead[l.peer]; ok && j == i {
+			r := stSys.Render("read " + l.readAt.Format("[15:04]"))
+			if prefix {
+				r = stSys.Render("["+l.peer+"] ") + r
+			}
+			rows = append(rows, r)
+		}
 	}
 	return rows, max(height, 1)
 }

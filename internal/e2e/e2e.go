@@ -83,6 +83,7 @@ const (
 	IClose = "close"
 	IFile  = "file"  // header of a file transfer: ID, Name, Size, Chunks, Sum
 	IChunk = "chunk" // one piece of a file transfer: ID, Seq, Data
+	IRead  = "read"  // read receipt: every message up to counter Upto was seen
 )
 
 // Inner is the decrypted content of a msg envelope.
@@ -98,6 +99,9 @@ type Inner struct {
 	Sum    []byte `json:"sum,omitempty"` // SHA-256 of the whole file
 	Seq    int    `json:"seq,omitempty"`
 	Data   []byte `json:"data,omitempty"`
+
+	// read receipts
+	Upto uint64 `json:"upto,omitempty"`
 }
 
 func (in *Inner) tooLarge() bool {
@@ -304,6 +308,10 @@ func (s *Session) Seal(in Inner) (*Envelope, error) {
 	ct := aead.Seal(nil, nonce(n), pt, ad(s.SID, s.sendDir, n))
 	return &Envelope{K: KMsg, SID: s.SID, N: n, CT: ct}, nil
 }
+
+// Sent is how many messages have been sealed on this session; every counter
+// the peer can legitimately refer to is below it.
+func (s *Session) Sent() uint64 { return s.sendN }
 
 // Open decrypts a msg envelope from the peer, rejecting replays.
 func (s *Session) Open(env *Envelope) (Inner, error) {

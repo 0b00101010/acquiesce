@@ -5,6 +5,7 @@ package client
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -33,7 +34,18 @@ const (
 	EvFileStart                     // Peer started sending an image (File without Data)
 	EvFile                          // image from Peer fully received (File with Data)
 	EvFileFailed                    // incoming image File.ID was abandoned (Text = reason)
+	EvRead                          // Peer has read our messages up to and including Ref
 )
+
+// MsgRef names one message of one chat: the chat's session id and the
+// message counter within it. Counters only grow, so "read up to N" covers
+// every earlier message of the same session.
+type MsgRef struct {
+	Session string
+	N       uint64
+}
+
+func refOf(s *e2e.Session, n uint64) MsgRef { return MsgRef{Session: hex.EncodeToString(s.SID), N: n} }
 
 // Event is something for the UI to show.
 type Event struct {
@@ -44,6 +56,7 @@ type Event struct {
 	Outgoing bool
 	Users    []wire.User
 	File     *File
+	Ref      MsgRef // EvMessage, EvFileStart: the message; EvRead: read up to here
 	At       time.Time
 }
 
@@ -324,9 +337,17 @@ func (c *Client) onRecv(from string, fromPub, body []byte) {
 		}
 		switch in.K {
 		case e2e.IText:
-			evs = append(evs, Event{Kind: EvMessage, Peer: from, PeerPub: s.PeerPub, Text: in.Text})
+			evs = append(evs, Event{Kind: EvMessage, Peer: from, PeerPub: s.PeerPub, Text: in.Text, Ref: refOf(s, env.N)})
 		case e2e.IFile, e2e.IChunk:
-			evs = append(evs, c.onFileLocked(from, in)...)
+			fevs := c.onFileLocked(from, in)
+			for i := range fevs {
+				fevs[i].Ref = refOf(s, env.N)
+			}
+			evs = append(evs, fevs...)
+		case e2e.IRead:
+			if in.Upto < s.Sent() { // cannot have read what we never sent
+				evs = append(evs, Event{Kind: EvRead, Peer: from, Ref: refOf(s, in.Upto)})
+			}
 		case e2e.IClose:
 			delete(c.sessions, from)
 			delete(c.inbound, from)
@@ -428,8 +449,15 @@ func (c *Client) Reject(peer string) error {
 
 // Send sends text to peer over the open chat.
 func (c *Client) Send(peer, text string) error {
+	_, err := c.SendText(peer, text)
+	return err
+}
+
+// SendText sends text to peer and returns the message's reference, which a
+// later EvRead from peer may cover.
+func (c *Client) SendText(peer, text string) (MsgRef, error) {
 	if len(text) > e2e.MaxText {
-		return fmt.Errorf("message too long (max %d bytes)", e2e.MaxText)
+		return MsgRef{}, fmt.Errorf("message too long (max %d bytes)", e2e.MaxText)
 	}
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
@@ -437,9 +465,28 @@ func (c *Client) Send(peer, text string) error {
 	s := c.sessions[peer]
 	if s == nil {
 		c.mu.Unlock()
-		return fmt.Errorf("no open chat with %s (use /chat %s)", peer, peer)
+		return MsgRef{}, fmt.Errorf("no open chat with %s (use /chat %s)", peer, peer)
 	}
 	env, err := s.Seal(e2e.Inner{K: e2e.IText, Text: text})
+	c.mu.Unlock()
+	if err != nil {
+		return MsgRef{}, err
+	}
+	return refOf(s, env.N), c.send(peer, env)
+}
+
+// MarkRead tells peer that we have seen its messages up to and including
+// ref. It does nothing if that chat is no longer the open one.
+func (c *Client) MarkRead(peer string, ref MsgRef) error {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	c.mu.Lock()
+	s := c.sessions[peer]
+	if s == nil || hex.EncodeToString(s.SID) != ref.Session {
+		c.mu.Unlock()
+		return nil
+	}
+	env, err := s.Seal(e2e.Inner{K: e2e.IRead, Upto: ref.N})
 	c.mu.Unlock()
 	if err != nil {
 		return err

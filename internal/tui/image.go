@@ -73,6 +73,7 @@ func (t *tempDir) remove() {
 type clipImageMsg struct{ data []byte }
 type sentImageMsg struct {
 	n   int
+	ref client.MsgRef
 	err error
 }
 
@@ -155,7 +156,10 @@ func (m *Model) sendImage(peer string, n int) tea.Cmd {
 	im.state = imgSending
 	m.add(line{peer: peer, who: identity.Tag(m.c.Me.ID, m.c.Me.Pub), mine: true, img: n})
 	c, f := m.c, im.file
-	return func() tea.Msg { return sentImageMsg{n, c.SendFile(peer, f)} }
+	return func() tea.Msg {
+		ref, err := c.SendFile(peer, f)
+		return sentImageMsg{n, ref, err}
+	}
 }
 
 func (m *Model) onSent(msg sentImageMsg) {
@@ -169,6 +173,12 @@ func (m *Model) onSent(msg sentImageMsg) {
 		return
 	}
 	im.state = imgSent
+	for i := range m.lines {
+		if l := &m.lines[i]; l.mine && l.img == msg.n {
+			l.ref = msg.ref
+			m.applyRead(l) // the receipt may have come while it was still sending
+		}
+	}
 }
 
 func transferKey(peer, id string) string { return peer + "\x00" + id }
@@ -181,7 +191,8 @@ func (m *Model) onFileEvent(ev client.Event) {
 		}
 		n := m.newImage(ev.Peer, false, ev.File, imgReceiving)
 		m.transfers[transferKey(ev.Peer, ev.File.ID)] = n
-		m.add(line{peer: ev.Peer, who: m.tag(ev.Peer), img: n})
+		m.add(line{peer: ev.Peer, who: m.tag(ev.Peer), img: n, ref: ev.Ref})
+		m.lastIn[ev.Peer] = ev.Ref
 	case client.EvFile:
 		k := transferKey(ev.Peer, ev.File.ID)
 		if im := m.images[m.transfers[k]]; im != nil {

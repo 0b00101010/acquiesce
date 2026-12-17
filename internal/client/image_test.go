@@ -46,7 +46,7 @@ func TestImageTransfer(t *testing.T) {
 	if f.Name != "secret-plans.png" || f.Mime != "image/png" {
 		t.Fatalf("name %q mime %q", f.Name, f.Mime)
 	}
-	if err := alice.SendFile("bob", f); err != nil {
+	if _, err := alice.SendFile("bob", f); err != nil {
 		t.Fatal(err)
 	}
 	start := waitFor(t, bob, client.EvFileStart, "alice")
@@ -108,7 +108,7 @@ func TestImageTransferAbortsWhenChatCloses(t *testing.T) {
 		t.Fatal(err)
 	}
 	errc := make(chan error, 1)
-	go func() { errc <- alice.SendFile("bob", f) }()
+	go func() { _, err := alice.SendFile("bob", f); errc <- err }()
 	waitFor(t, bob, client.EvFileStart, "alice")
 	bob.CloseChat("alice")
 	select {

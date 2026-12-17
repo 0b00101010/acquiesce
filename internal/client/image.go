@@ -115,12 +115,13 @@ func chunkCount(size int) int { return (size + e2e.MaxChunk - 1) / e2e.MaxChunk 
 // SendFile sends f to peer over the open chat. It blocks until the last
 // chunk is handed to the server (about 4 s per MB), so call it off the UI
 // thread. Chat messages can be sent while it runs; other images wait.
-func (c *Client) SendFile(peer string, f *File) error {
+// The returned reference (the image's header) is what EvRead refers to.
+func (c *Client) SendFile(peer string, f *File) (MsgRef, error) {
 	c.mu.Lock()
 	s := c.sessions[peer]
 	c.mu.Unlock()
 	if s == nil {
-		return fmt.Errorf("no open chat with %s (use /chat %s)", peer, peer)
+		return MsgRef{}, fmt.Errorf("no open chat with %s (use /chat %s)", peer, peer)
 	}
 	c.fileMu.Lock()
 	defer c.fileMu.Unlock()
@@ -131,33 +132,38 @@ func (c *Client) SendFile(peer string, f *File) error {
 		end := min((i+1)*e2e.MaxChunk, len(f.Data))
 		msgs = append(msgs, e2e.Inner{K: e2e.IChunk, ID: f.ID, Seq: i, Data: f.Data[i*e2e.MaxChunk : end]})
 	}
+	var ref MsgRef
 	for i, in := range msgs {
 		if i > 0 {
 			time.Sleep(c.ChunkInterval)
 		}
-		if err := c.sealTo(peer, s, in); err != nil {
-			return err
+		n, err := c.sealTo(peer, s, in)
+		if err != nil {
+			return MsgRef{}, err
+		}
+		if i == 0 {
+			ref = refOf(s, n)
 		}
 	}
-	return nil
+	return ref, nil
 }
 
 // sealTo seals one inner message on session s, failing if the chat with
 // peer has since been closed or restarted.
-func (c *Client) sealTo(peer string, s *e2e.Session, in e2e.Inner) error {
+func (c *Client) sealTo(peer string, s *e2e.Session, in e2e.Inner) (uint64, error) {
 	c.sendMu.Lock()
 	defer c.sendMu.Unlock()
 	c.mu.Lock()
 	if c.sessions[peer] != s {
 		c.mu.Unlock()
-		return fmt.Errorf("chat with %s ended during the transfer", peer)
+		return 0, fmt.Errorf("chat with %s ended during the transfer", peer)
 	}
 	env, err := s.Seal(in)
 	c.mu.Unlock()
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return c.send(peer, env)
+	return env.N, c.send(peer, env)
 }
 
 // inFile is a transfer being received.
